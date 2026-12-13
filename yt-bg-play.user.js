@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube / YT Music background play (Android browsers)
 // @namespace    local.yt-bg-play
-// @version      1.0.0
+// @version      1.1.0
 // @description  Stops YouTube Music and YouTube from pausing when the screen is off or the browser is in the background.
 // @match        *://music.youtube.com/*
 // @match        *://m.youtube.com/*
@@ -24,6 +24,43 @@
 
 (function () {
   'use strict';
+
+  // 5 (declared first, used by 4). Firefox Android only: in the gap between two tracks nothing is
+  //    playing, so Firefox drops the tab's media/foreground status and Android freezes the content
+  //    process while the screen is off; the next track then only starts after unlocking. Bridge the
+  //    gap with a looping, inaudible 15 Hz tone (-41 dBFS) started just before the track ends and
+  //    stopped as soon as the next track plays, the user pauses, or after 30 s.
+  const isFirefox = /Firefox\//.test(navigator.userAgent);
+  let keepAlive = null;
+  let keepAliveTimer = 0;
+  const makeKeepAlive = () => {
+    const rate = 8000, n = rate * 5; // 5 s: long enough to count as controllable media
+    const v = new DataView(new ArrayBuffer(44 + n * 2));
+    const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true);
+    v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.round(300 * Math.sin(2 * Math.PI * 15 * i / rate)), true);
+    const a = document.createElement('audio');
+    a.src = URL.createObjectURL(new Blob([v], { type: 'audio/wav' }));
+    a.loop = true;
+    a.preload = 'auto';
+    a.hidden = true;
+    (document.body || document.documentElement).appendChild(a);
+    return a;
+  };
+  function startKeepAlive() {
+    if (!isFirefox) return;
+    keepAlive = keepAlive || makeKeepAlive();
+    clearTimeout(keepAliveTimer);
+    keepAliveTimer = setTimeout(stopKeepAlive, 30_000);
+    if (keepAlive.paused) keepAlive.play().catch((err) => console.debug('[yt-bg-play] keep-alive blocked', err));
+  }
+  function stopKeepAlive() {
+    clearTimeout(keepAliveTimer);
+    if (keepAlive && !keepAlive.paused) keepAlive.pause();
+  }
 
   // 1. Core fix: every player response reads as backgroundable unless the server sent its own value.
   //    JSON.parse / object literals create own properties, which shadow this prototype accessor.
@@ -56,7 +93,8 @@
   // 4. Safety net: after a track ends and the next one loads, make sure it actually plays,
   //    unless the user paused in the meantime.
   let lastUserPause = 0;
-  const markUser = (e) => { if (e.isTrusted) lastUserPause = Date.now(); };
+  const userPaused = () => { lastUserPause = Date.now(); stopKeepAlive(); };
+  const markUser = (e) => { if (e.isTrusted) userPaused(); };
   for (const type of ['pointerdown', 'touchstart', 'keydown']) {
     window.addEventListener(type, markUser, { capture: true, passive: true });
   }
@@ -66,7 +104,7 @@
     mediaSession.setActionHandler = (action, handler) => setActionHandler(
       action,
       handler && (action === 'pause' || action === 'stop')
-        ? (details) => { lastUserPause = Date.now(); return handler(details); }
+        ? (details) => { userPaused(); return handler(details); }
         : handler,
     );
   }
@@ -75,12 +113,19 @@
   let resumeTimer = 0;
   const onMedia = (e) => {
     const video = e.target;
-    if (!(video instanceof HTMLMediaElement)) return;
-    if (e.type === 'ended') {
+    if (!(video instanceof HTMLMediaElement) || video === keepAlive) return;
+    if (e.type === 'timeupdate') {
+      const left = video.duration - video.currentTime;
+      if (video.paused || !Number.isFinite(left) || video.duration < 5) return;
+      if (left < 2.5) startKeepAlive();           // track about to end
+      else if (left > 5) stopKeepAlive();         // looped / seeked back
+    } else if (e.type === 'ended') {
       endedAt = Date.now();
+      startKeepAlive();
     } else if (e.type === 'playing') {
       endedAt = 0;
       clearTimeout(resumeTimer);
+      stopKeepAlive();
     } else if (endedAt && Date.now() - endedAt < 15_000) { // loadeddata / canplay of the next track
       const since = endedAt;
       clearTimeout(resumeTimer);
@@ -92,7 +137,7 @@
       }, 1500);
     }
   };
-  for (const type of ['ended', 'playing', 'loadeddata', 'canplay']) {
+  for (const type of ['timeupdate', 'ended', 'playing', 'loadeddata', 'canplay']) {
     document.addEventListener(type, onMedia, true);
   }
 })();
